@@ -5,7 +5,7 @@ Build a lightweight, mobile-first PWA called "FairFare" to help users decide whe
 
 **Product Vision:** FairFare is a decision layer, NOT a fare comparison scraper. We provide guidance, not price predictions.
 
-**Status:** Production Readiness V1.1 - Google Places API Integration Complete
+**Status:** Production Readiness V1.2 - Backend Memory Optimization Complete
 
 ## User Personas
 - Commuters who want to quickly decide between Uber and Lyft
@@ -197,6 +197,11 @@ Build a lightweight, mobile-first PWA called "FairFare" to help users decide whe
 - **Terms:** /terms
 
 ## Changelog
+- **June 2025:** Backend memory optimization - shared httpx.AsyncClient with connection pooling
+  - Single shared HTTP client at startup (was: new client per request)
+  - Connection limits: max 20 connections, 10 keepalive
+  - Proper cleanup on shutdown via FastAPI lifespan context manager
+  - Fixes Render memory limit crashes under concurrent load
 - **March 2025:** Google Places API integration for verified addresses and accurate coordinates
 - **March 2025:** Price range display with surge buffer ($48–69 format)
 - **March 2025:** Passenger context fields (Who is riding? / Passengers)

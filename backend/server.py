@@ -1,4 +1,5 @@
 from fastapi import FastAPI, APIRouter, HTTPException
+from contextlib import asynccontextmanager
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
@@ -19,20 +20,56 @@ load_dotenv(ROOT_DIR / '.env')
 
 # MongoDB connection - optional for FairFare (not needed for core functionality)
 mongo_url = os.environ.get('MONGO_URL', '')
-client = None
+mongo_client = None
 db = None
 if mongo_url:
     try:
-        client = AsyncIOMotorClient(mongo_url)
-        db = client[os.environ.get('DB_NAME', 'fairfare')]
+        mongo_client = AsyncIOMotorClient(mongo_url)
+        db = mongo_client[os.environ.get('DB_NAME', 'fairfare')]
     except Exception as e:
         logging.warning(f"MongoDB connection failed (non-critical): {e}")
 
 # Google Places API key
 GOOGLE_PLACES_API_KEY = os.environ.get('GOOGLE_PLACES_API_KEY', '')
 
-# Create the main app without a prefix
-app = FastAPI()
+# Shared HTTP client - initialized at startup, reused across all requests
+# This prevents memory bloat from creating new connection pools per request
+http_client: httpx.AsyncClient = None
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Manage application lifecycle - startup and shutdown"""
+    global http_client
+    
+    # Startup: Create shared HTTP client with connection limits
+    # These limits prevent memory exhaustion under load
+    http_client = httpx.AsyncClient(
+        limits=httpx.Limits(
+            max_connections=20,          # Max total connections
+            max_keepalive_connections=10, # Max idle connections to keep
+            keepalive_expiry=30.0        # Close idle connections after 30s
+        ),
+        timeout=httpx.Timeout(
+            connect=5.0,    # Connection timeout
+            read=15.0,      # Read timeout (Google APIs can be slow)
+            write=10.0,     # Write timeout
+            pool=10.0       # Wait for connection from pool
+        )
+    )
+    logging.info("Shared HTTP client initialized with connection limits")
+    
+    yield  # Application runs here
+    
+    # Shutdown: Clean up resources
+    if http_client:
+        await http_client.aclose()
+        logging.info("Shared HTTP client closed")
+    if mongo_client:
+        mongo_client.close()
+        logging.info("MongoDB client closed")
+
+# Create the main app with lifespan manager
+app = FastAPI(lifespan=lifespan)
 
 # Create a router with the /api prefix
 api_router = APIRouter(prefix="/api")
@@ -455,64 +492,62 @@ async def reverse_geocode(request: ReverseGeocodeRequest):
         raise HTTPException(status_code=500, detail="Google Places API key not configured")
     
     try:
-        async with httpx.AsyncClient() as http_client:
+        # Use shared http_client instead of creating new one per request
+        response = await http_client.get(
+            "https://maps.googleapis.com/maps/api/geocode/json",
+            params={
+                "latlng": f"{request.latitude},{request.longitude}",
+                "key": GOOGLE_PLACES_API_KEY,
+                "result_type": "street_address|premise|subpremise|route"
+            }
+        )
+        
+        if response.status_code != 200:
+            logger.error(f"Google Geocoding API error: {response.status_code} - {response.text}")
+            raise HTTPException(status_code=502, detail="Failed to reverse geocode")
+        
+        data = response.json()
+        
+        if data.get("status") != "OK" or not data.get("results"):
+            # Fallback: try without result_type filter
             response = await http_client.get(
                 "https://maps.googleapis.com/maps/api/geocode/json",
                 params={
                     "latlng": f"{request.latitude},{request.longitude}",
-                    "key": GOOGLE_PLACES_API_KEY,
-                    "result_type": "street_address|premise|subpremise|route"
-                },
-                timeout=10.0
+                    "key": GOOGLE_PLACES_API_KEY
+                }
             )
-            
-            if response.status_code != 200:
-                logger.error(f"Google Geocoding API error: {response.status_code} - {response.text}")
-                raise HTTPException(status_code=502, detail="Failed to reverse geocode")
-            
             data = response.json()
+        
+        if data.get("status") == "OK" and data.get("results"):
+            result = data["results"][0]
             
-            if data.get("status") != "OK" or not data.get("results"):
-                # Fallback: try without result_type filter
-                response = await http_client.get(
-                    "https://maps.googleapis.com/maps/api/geocode/json",
-                    params={
-                        "latlng": f"{request.latitude},{request.longitude}",
-                        "key": GOOGLE_PLACES_API_KEY
-                    },
-                    timeout=10.0
-                )
-                data = response.json()
+            # Parse address components
+            components = {}
+            for comp in result.get("address_components", []):
+                types = comp.get("types", [])
+                if "street_number" in types:
+                    components["street_number"] = comp["long_name"]
+                elif "route" in types:
+                    components["street"] = comp["long_name"]
+                elif "locality" in types:
+                    components["city"] = comp["long_name"]
+                elif "administrative_area_level_1" in types:
+                    components["state"] = comp["short_name"]
+                elif "postal_code" in types:
+                    components["zip"] = comp["long_name"]
             
-            if data.get("status") == "OK" and data.get("results"):
-                result = data["results"][0]
-                
-                # Parse address components
-                components = {}
-                for comp in result.get("address_components", []):
-                    types = comp.get("types", [])
-                    if "street_number" in types:
-                        components["street_number"] = comp["long_name"]
-                    elif "route" in types:
-                        components["street"] = comp["long_name"]
-                    elif "locality" in types:
-                        components["city"] = comp["long_name"]
-                    elif "administrative_area_level_1" in types:
-                        components["state"] = comp["short_name"]
-                    elif "postal_code" in types:
-                        components["zip"] = comp["long_name"]
-                
-                return ReverseGeocodeResponse(
-                    formatted_address=result.get("formatted_address", ""),
-                    place_id=result.get("place_id"),
-                    address_components=components
-                )
-            
-            # If no results, return coordinates as fallback
             return ReverseGeocodeResponse(
-                formatted_address=f"Location ({request.latitude:.4f}, {request.longitude:.4f})",
-                address_components={}
+                formatted_address=result.get("formatted_address", ""),
+                place_id=result.get("place_id"),
+                address_components=components
             )
+        
+        # If no results, return coordinates as fallback
+        return ReverseGeocodeResponse(
+            formatted_address=f"Location ({request.latitude:.4f}, {request.longitude:.4f})",
+            address_components={}
+        )
             
     except httpx.TimeoutException:
         logger.error("Google Geocoding API timeout")
@@ -550,31 +585,30 @@ async def forward_geocode(request: ForwardGeocodeRequest):
         if request.location_lat and request.location_lng:
             params["bounds"] = f"{request.location_lat - 0.5},{request.location_lng - 0.5}|{request.location_lat + 0.5},{request.location_lng + 0.5}"
         
-        async with httpx.AsyncClient() as http_client:
-            response = await http_client.get(
-                "https://maps.googleapis.com/maps/api/geocode/json",
-                params=params,
-                timeout=10.0
+        # Use shared http_client instead of creating new one per request
+        response = await http_client.get(
+            "https://maps.googleapis.com/maps/api/geocode/json",
+            params=params
+        )
+        
+        if response.status_code != 200:
+            logger.error(f"Google Geocoding API error: {response.status_code}")
+            raise HTTPException(status_code=502, detail="Failed to geocode address")
+        
+        data = response.json()
+        
+        if data.get("status") == "OK" and data.get("results"):
+            result = data["results"][0]
+            location = result["geometry"]["location"]
+            
+            return ForwardGeocodeResponse(
+                latitude=location["lat"],
+                longitude=location["lng"],
+                formatted_address=result.get("formatted_address", request.address),
+                place_id=result.get("place_id")
             )
-            
-            if response.status_code != 200:
-                logger.error(f"Google Geocoding API error: {response.status_code}")
-                raise HTTPException(status_code=502, detail="Failed to geocode address")
-            
-            data = response.json()
-            
-            if data.get("status") == "OK" and data.get("results"):
-                result = data["results"][0]
-                location = result["geometry"]["location"]
-                
-                return ForwardGeocodeResponse(
-                    latitude=location["lat"],
-                    longitude=location["lng"],
-                    formatted_address=result.get("formatted_address", request.address),
-                    place_id=result.get("place_id")
-                )
-            
-            raise HTTPException(status_code=404, detail="Address not found")
+        
+        raise HTTPException(status_code=404, detail="Address not found")
             
     except httpx.TimeoutException:
         logger.error("Google Geocoding API timeout")
@@ -624,53 +658,52 @@ async def places_autocomplete(request: PlacesAutocompleteRequest):
         }
     
     try:
-        async with httpx.AsyncClient() as http_client:
-            response = await http_client.post(
-                "https://places.googleapis.com/v1/places:autocomplete",
-                json=payload,
-                headers={
-                    "Content-Type": "application/json",
-                    "X-Goog-Api-Key": GOOGLE_PLACES_API_KEY,
-                    "X-Goog-FieldMask": "suggestions.placePrediction.placeId,suggestions.placePrediction.text,suggestions.placePrediction.structuredFormat,suggestions.placePrediction.types,suggestions.placePrediction.distanceMeters"
-                },
-                timeout=10.0
-            )
-            
-            if response.status_code != 200:
-                logger.error(f"Google Places API error: {response.status_code} - {response.text}")
-                raise HTTPException(status_code=502, detail="Failed to get suggestions from Google Places API")
-            
-            data = response.json()
-            suggestions = []
-            
-            for suggestion in data.get("suggestions", []):
-                if "placePrediction" in suggestion:
-                    place = suggestion["placePrediction"]
-                    structured = place.get("structuredFormat", {})
-                    
-                    # Get distance if available (in meters from Google)
-                    distance_meters = place.get("distanceMeters")
-                    distance_miles = None
-                    if distance_meters is not None:
-                        distance_miles = round(distance_meters / 1609.34, 1)  # Convert to miles
-                    
-                    suggestions.append(PlaceSuggestion(
-                        place_id=place.get("placeId", ""),
-                        main_text=structured.get("mainText", {}).get("text", ""),
-                        secondary_text=structured.get("secondaryText", {}).get("text", ""),
-                        full_address=place.get("text", {}).get("text", ""),
-                        types=place.get("types", []),
-                        distance_miles=distance_miles
-                    ))
-            
-            # Sort by distance if we have location-based results
-            if request.location_lat and request.location_lng:
-                suggestions.sort(key=lambda x: x.distance_miles if x.distance_miles is not None else 9999)
-            
-            return PlacesAutocompleteResponse(
-                suggestions=suggestions,
-                session_token=session_token
-            )
+        # Use shared http_client instead of creating new one per request
+        response = await http_client.post(
+            "https://places.googleapis.com/v1/places:autocomplete",
+            json=payload,
+            headers={
+                "Content-Type": "application/json",
+                "X-Goog-Api-Key": GOOGLE_PLACES_API_KEY,
+                "X-Goog-FieldMask": "suggestions.placePrediction.placeId,suggestions.placePrediction.text,suggestions.placePrediction.structuredFormat,suggestions.placePrediction.types,suggestions.placePrediction.distanceMeters"
+            }
+        )
+        
+        if response.status_code != 200:
+            logger.error(f"Google Places API error: {response.status_code} - {response.text}")
+            raise HTTPException(status_code=502, detail="Failed to get suggestions from Google Places API")
+        
+        data = response.json()
+        suggestions = []
+        
+        for suggestion in data.get("suggestions", []):
+            if "placePrediction" in suggestion:
+                place = suggestion["placePrediction"]
+                structured = place.get("structuredFormat", {})
+                
+                # Get distance if available (in meters from Google)
+                distance_meters = place.get("distanceMeters")
+                distance_miles = None
+                if distance_meters is not None:
+                    distance_miles = round(distance_meters / 1609.34, 1)  # Convert to miles
+                
+                suggestions.append(PlaceSuggestion(
+                    place_id=place.get("placeId", ""),
+                    main_text=structured.get("mainText", {}).get("text", ""),
+                    secondary_text=structured.get("secondaryText", {}).get("text", ""),
+                    full_address=place.get("text", {}).get("text", ""),
+                    types=place.get("types", []),
+                    distance_miles=distance_miles
+                ))
+        
+        # Sort by distance if we have location-based results
+        if request.location_lat and request.location_lng:
+            suggestions.sort(key=lambda x: x.distance_miles if x.distance_miles is not None else 9999)
+        
+        return PlacesAutocompleteResponse(
+            suggestions=suggestions,
+            session_token=session_token
+        )
             
     except httpx.TimeoutException:
         logger.error("Google Places API timeout")
@@ -687,32 +720,31 @@ async def get_place_details(request: PlaceDetailsRequest):
         raise HTTPException(status_code=500, detail="Google Places API key not configured")
     
     try:
-        async with httpx.AsyncClient() as http_client:
-            response = await http_client.get(
-                f"https://places.googleapis.com/v1/places/{request.place_id}",
-                headers={
-                    "Content-Type": "application/json",
-                    "X-Goog-Api-Key": GOOGLE_PLACES_API_KEY,
-                    "X-Goog-FieldMask": "id,displayName,formattedAddress,location,types"
-                },
-                timeout=10.0
-            )
-            
-            if response.status_code != 200:
-                logger.error(f"Google Places Details API error: {response.status_code} - {response.text}")
-                raise HTTPException(status_code=502, detail="Failed to get place details from Google Places API")
-            
-            data = response.json()
-            location = data.get("location", {})
-            
-            return PlaceDetailsResponse(
-                place_id=data.get("id", request.place_id),
-                formatted_address=data.get("formattedAddress", ""),
-                latitude=location.get("latitude", 0.0),
-                longitude=location.get("longitude", 0.0),
-                name=data.get("displayName", {}).get("text"),
-                types=data.get("types", [])
-            )
+        # Use shared http_client instead of creating new one per request
+        response = await http_client.get(
+            f"https://places.googleapis.com/v1/places/{request.place_id}",
+            headers={
+                "Content-Type": "application/json",
+                "X-Goog-Api-Key": GOOGLE_PLACES_API_KEY,
+                "X-Goog-FieldMask": "id,displayName,formattedAddress,location,types"
+            }
+        )
+        
+        if response.status_code != 200:
+            logger.error(f"Google Places Details API error: {response.status_code} - {response.text}")
+            raise HTTPException(status_code=502, detail="Failed to get place details from Google Places API")
+        
+        data = response.json()
+        location = data.get("location", {})
+        
+        return PlaceDetailsResponse(
+            place_id=data.get("id", request.place_id),
+            formatted_address=data.get("formattedAddress", ""),
+            latitude=location.get("latitude", 0.0),
+            longitude=location.get("longitude", 0.0),
+            name=data.get("displayName", {}).get("text"),
+            types=data.get("types", [])
+        )
             
     except httpx.TimeoutException:
         logger.error("Google Places Details API timeout")
@@ -734,34 +766,34 @@ class IPGeoResponse(BaseModel):
 async def get_ip_geolocation():
     """Get approximate location based on IP address - for location-biased search fallback"""
     try:
-        async with httpx.AsyncClient() as http_client:
-            # Try ip-api.com first (no rate limit issues, allows 45 requests/minute)
-            response = await http_client.get("http://ip-api.com/json/?fields=status,lat,lon,city,regionName,country", timeout=5.0)
-            if response.status_code == 200:
-                data = response.json()
-                if data.get("status") == "success":
-                    return IPGeoResponse(
-                        latitude=data.get("lat"),
-                        longitude=data.get("lon"),
-                        city=data.get("city"),
-                        region=data.get("regionName"),
-                        country=data.get("country")
-                    )
-            
-            # Fallback to ipapi.co
-            response = await http_client.get("https://ipapi.co/json/", timeout=5.0)
-            if response.status_code == 200:
-                data = response.json()
+        # Use shared http_client instead of creating new one per request
+        # Try ip-api.com first (no rate limit issues, allows 45 requests/minute)
+        response = await http_client.get("http://ip-api.com/json/?fields=status,lat,lon,city,regionName,country")
+        if response.status_code == 200:
+            data = response.json()
+            if data.get("status") == "success":
                 return IPGeoResponse(
-                    latitude=data.get("latitude"),
-                    longitude=data.get("longitude"),
+                    latitude=data.get("lat"),
+                    longitude=data.get("lon"),
                     city=data.get("city"),
-                    region=data.get("region"),
-                    country=data.get("country_name")
+                    region=data.get("regionName"),
+                    country=data.get("country")
                 )
-            else:
-                logger.warning(f"IP geolocation APIs returned errors")
-                raise HTTPException(status_code=502, detail="IP geolocation service unavailable")
+        
+        # Fallback to ipapi.co
+        response = await http_client.get("https://ipapi.co/json/")
+        if response.status_code == 200:
+            data = response.json()
+            return IPGeoResponse(
+                latitude=data.get("latitude"),
+                longitude=data.get("longitude"),
+                city=data.get("city"),
+                region=data.get("region"),
+                country=data.get("country_name")
+            )
+        else:
+            logger.warning("IP geolocation APIs returned errors")
+            raise HTTPException(status_code=502, detail="IP geolocation service unavailable")
     except httpx.TimeoutException:
         raise HTTPException(status_code=504, detail="IP geolocation service timeout")
     except Exception as e:
@@ -787,8 +819,3 @@ logging.basicConfig(
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
 )
 logger = logging.getLogger(__name__)
-
-@app.on_event("shutdown")
-async def shutdown_db_client():
-    if client:
-        client.close()
