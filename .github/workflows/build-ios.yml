@@ -255,9 +255,14 @@ jobs:
         echo "Key ID: $APP_STORE_CONNECT_KEY_ID"
         echo "Issuer ID: $APP_STORE_CONNECT_ISSUER_ID"
         
-        xcrun altool --upload-app \
+        # Pass the app's App Store ID directly so altool doesn't have to look it up
+        # from the bundle ID (that lookup fails on newer Xcode versions).
+        xcrun altool --upload-package "$IPA_PATH" \
           --type ios \
-          --file "$IPA_PATH" \
+          --apple-id "6761694835" \
+          --bundle-id "com.tryfairfare.app" \
+          --bundle-version "${{ github.event.inputs.build_number }}" \
+          --bundle-short-version-string "${{ github.event.inputs.version_name }}" \
           --apiKey "$APP_STORE_CONNECT_KEY_ID" \
           --apiIssuer "$APP_STORE_CONNECT_ISSUER_ID"
         
