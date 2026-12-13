@@ -10,7 +10,7 @@ import { App as CapacitorApp } from '@capacitor/app';
 import { Geolocation } from '@capacitor/geolocation';
 
 // Production backend URL - hardcoded as fallback if env var missing
-const PRODUCTION_BACKEND = 'https://fairfare-api.onrender.com';
+const PRODUCTION_BACKEND = 'https://fairfare-api-j81u.onrender.com';
 const BACKEND_URL = process.env.REACT_APP_BACKEND_URL || PRODUCTION_BACKEND;
 const API = `${BACKEND_URL}/api`;
 

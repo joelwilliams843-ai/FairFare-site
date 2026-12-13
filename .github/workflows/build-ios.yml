@@ -37,7 +37,7 @@ jobs:
     - name: Build web app
       working-directory: frontend
       env:
-        REACT_APP_BACKEND_URL: https://fairfare-api.onrender.com
+        REACT_APP_BACKEND_URL: https://fairfare-api-j81u.onrender.com
       run: yarn build
     
     - name: Sync Capacitor to iOS
