@@ -56,6 +56,25 @@ class LocalTimeTests(unittest.TestCase):
         self.assertEqual(approximate_us_timezone(34.05, -118.24), "America/Los_Angeles")
 
 
+class NightlifeTests(unittest.TestCase):
+    def test_suburban_saturday_night_is_not_busy(self):
+        mcdonough = (33.447, -84.147)
+        t = trip(utc(2026, 12, 12, 22, 51), pickup=mcdonough, destination=ATL_AIRPORT)
+        self.assertEqual(t.demand_level, 1)
+
+    def test_midtown_saturday_night_is_busy(self):
+        t = trip(utc(2026, 12, 12, 22, 51), pickup=MIDTOWN, destination=ATL_AIRPORT)
+        self.assertEqual(t.demand_level, 2)
+
+    def test_real_lyft_quote_falls_in_range(self):
+        # Real quote, Sat Dec 12 2026 10:51 PM: McDonough to ATL, 29.03 mi, 38 min, Lyft Standard $41.91
+        t = trip(utc(2026, 12, 12, 22, 51), pickup=(33.447, -84.147), destination=ATL_AIRPORT,
+                 miles=29.03, minutes=38)
+        lyft = next(e for e in t.estimates if e.provider == "Lyft")
+        self.assertLessEqual(lyft.estimated_price_min, 41.91)
+        self.assertGreaterEqual(lyft.estimated_price_max, 41.91)
+
+
 class PricingTests(unittest.TestCase):
     def test_returns_dollar_ranges_for_both_services(self):
         t = trip(utc(2026, 12, 15, 13))

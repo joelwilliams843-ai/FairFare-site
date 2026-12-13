@@ -35,7 +35,7 @@ DEMAND_LEVELS = {
     1: {"label": "Normal demand", "surge": "Low", "availability": "Good",
         "multiplier": (1.00, 1.15), "typical_wait": 5},
     2: {"label": "Busy — expect delays", "surge": "Moderate", "availability": "Limited",
-        "multiplier": (1.05, 1.30), "typical_wait": 8},
+        "multiplier": (1.00, 1.30), "typical_wait": 8},
     3: {"label": "High demand — consider waiting", "surge": "High", "availability": "Busy",
         "multiplier": (1.25, 1.80), "typical_wait": 11},
 }
@@ -89,14 +89,19 @@ def to_local(now_utc: datetime, tz_name: str) -> datetime:
         return now_utc.astimezone(ZoneInfo("America/New_York"))
 
 
-def time_of_day_demand(local: datetime) -> Tuple[int, Optional[str]]:
-    """Demand level from local day and hour, with a plain-English reason."""
+URBAN_CORE_MILES = 10  # nightlife surges cluster near downtown, not the suburbs
+
+
+def time_of_day_demand(local: datetime, urban_core: bool = True) -> Tuple[int, Optional[str]]:
+    """Demand level from local day and hour, with a plain-English reason.
+    Weekend nightlife only counts as busy near a city center; real quotes showed
+    no surge for suburban pickups on a Saturday night."""
     h, wd = local.hour, local.weekday()  # Monday = 0
     weekday = wd < 5
     if weekday and (7 <= h < 10 or 16 <= h < 19):
         return 2, "Rush hour"
     if (wd == 4 and h >= 21) or (wd == 5 and (h >= 21 or h < 3)) or (wd == 6 and h < 3):
-        return 2, "Weekend nightlife hours"
+        return (2, "Weekend nightlife hours") if urban_core else (1, "Weekend night")
     if 1 <= h < 5:
         return 1, "Late night, fewer drivers on the road"
     if not weekday:
@@ -171,7 +176,11 @@ def estimate_trip(
     cards = cards or load_rate_cards()
     local = to_local(now_utc, tz_name)
 
-    time_level, time_reason = time_of_day_demand(local)
+    urban_core = any(
+        haversine_miles(pickup[0], pickup[1], m["center"][0], m["center"][1]) <= URBAN_CORE_MILES
+        for m in cards.get("metros", {}).values()
+    )
+    time_level, time_reason = time_of_day_demand(local, urban_core)
     level = max(time_level, event_level)
     if time_level >= 2 and event_level >= 2:
         level = 3  # rush hour plus a big event stacks up
