@@ -74,6 +74,18 @@ class NightlifeTests(unittest.TestCase):
         self.assertLessEqual(lyft.estimated_price_min, 41.91)
         self.assertGreaterEqual(lyft.estimated_price_max, 41.91)
 
+    def test_real_uber_quote_falls_in_range_and_lyft_flagged_cheaper(self):
+        # Same trip, 10:52 PM: UberX $52.93 (Lyft $41.91)
+        t = trip(utc(2026, 12, 12, 22, 52), pickup=(33.447, -84.147), destination=ATL_AIRPORT,
+                 miles=29.03, minutes=38)
+        uber = next(e for e in t.estimates if e.provider == "Uber")
+        lyft = next(e for e in t.estimates if e.provider == "Lyft")
+        self.assertLessEqual(uber.estimated_price_min, 52.93)
+        self.assertGreaterEqual(uber.estimated_price_max, 52.93)
+        uber_mid = (uber.estimated_price_min + uber.estimated_price_max) / 2
+        lyft_mid = (lyft.estimated_price_min + lyft.estimated_price_max) / 2
+        self.assertGreaterEqual(uber_mid - lyft_mid, max(3, 0.08 * lyft_mid))
+
 
 class PricingTests(unittest.TestCase):
     def test_returns_dollar_ranges_for_both_services(self):

@@ -2,3 +2,4 @@ date,time,metro,service,pickup,destination,miles,minutes,quoted_price,notes
 # Example row below. Replace with real quotes; lines starting with # are ignored.
 #2026-12-15,13:10,atlanta,UberX,ATL Airport,Ponce City Market,12.4,19,31.85,no surge shown
 2026-12-12,22:51,atlanta,Lyft Standard,McDonough,ATL airport (American Airlines),29.03,38,41.91,Saturday night; FairFare showed busy
+2026-12-12,22:52,atlanta,UberX,McDonough,ATL airport (American Airlines),29.03,38,52.93,Saturday night; same trip as Lyft quote

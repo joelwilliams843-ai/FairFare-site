@@ -2,17 +2,49 @@
   "_note": "STARTING VALUES ONLY. These are approximations, not published Uber/Lyft rates. Calibrate them with real quotes using calibrate.py before relying on them. Uber and Lyft use upfront pricing, so a rate card is a model of their prices, not their actual formula.",
   "_fields": "base, per_mile, per_minute and booking_fee are in USD. minimum is the lowest fare charged. calibration is a multiplier set by calibrate.py (1.0 = uncalibrated).",
   "default": {
-    "UberX": {"base": 1.50, "per_mile": 1.05, "per_minute": 0.25, "booking_fee": 2.75, "minimum": 8.00, "calibration": 1.0},
-    "Lyft Standard": {"base": 1.40, "per_mile": 1.00, "per_minute": 0.25, "booking_fee": 2.65, "minimum": 7.50, "calibration": 1.0}
+    "UberX": {
+      "base": 1.5,
+      "per_mile": 1.05,
+      "per_minute": 0.25,
+      "booking_fee": 2.75,
+      "minimum": 8.0,
+      "calibration": 1.0
+    },
+    "Lyft Standard": {
+      "base": 1.4,
+      "per_mile": 1.0,
+      "per_minute": 0.25,
+      "booking_fee": 2.65,
+      "minimum": 7.5,
+      "calibration": 1.0
+    }
   },
   "metros": {
     "atlanta": {
-      "center": [33.749, -84.388],
+      "center": [
+        33.749,
+        -84.388
+      ],
       "radius_miles": 45,
       "services": {
-        "UberX": {"base": 1.50, "per_mile": 1.05, "per_minute": 0.25, "booking_fee": 2.75, "minimum": 8.00, "calibration": 1.0},
-        "Lyft Standard": {"base": 1.40, "per_mile": 1.00, "per_minute": 0.25, "booking_fee": 2.65, "minimum": 7.50, "calibration": 1.0}
+        "UberX": {
+          "base": 1.5,
+          "per_mile": 1.05,
+          "per_minute": 0.25,
+          "booking_fee": 2.75,
+          "minimum": 8.0,
+          "calibration": 1.1
+        },
+        "Lyft Standard": {
+          "base": 1.4,
+          "per_mile": 1.0,
+          "per_minute": 0.25,
+          "booking_fee": 2.65,
+          "minimum": 7.5,
+          "calibration": 0.99
+        }
       }
     }
-  }
+  },
+  "_calibration_log": "Atlanta: 2026-12-12 first quotes (Sat 10:51 PM, 29 mi airport trip): Lyft $41.91, UberX $52.93. Uber set halfway toward the quote (1.10 vs 1.21) pending more data."
 }
