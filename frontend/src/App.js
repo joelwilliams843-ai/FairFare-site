@@ -14,6 +14,15 @@ const PRODUCTION_BACKEND = 'https://fairfare-api.onrender.com';
 const BACKEND_URL = process.env.REACT_APP_BACKEND_URL || PRODUCTION_BACKEND;
 const API = `${BACKEND_URL}/api`;
 
+// The rider's time zone, so the server judges rush hour by local time.
+const getDeviceTimezone = () => {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || null;
+  } catch (e) {
+    return null;
+  }
+};
+
 // Log the API URL for debugging
 console.log('[FairFare:Config] Backend URL:', BACKEND_URL);
 console.log('[FairFare:Config] API endpoint:', API);
@@ -264,10 +273,10 @@ function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pickup, destination, pickupCoords?.lat, destCoords?.lat]);
 
-  // Price check simulation for watched routes
+  // Re-check watched routes every 5 minutes while the app is open
   useEffect(() => {
     if (watchedRoutes.length > 0) {
-      // Check prices every 5 minutes (simulated)
+      // Check estimates every 5 minutes
       priceCheckInterval.current = setInterval(() => {
         checkWatchedRoutePrices();
       }, 300000); // 5 minutes
@@ -281,38 +290,54 @@ function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [watchedRoutes]);
 
-  // Simulated price check function
-  const checkWatchedRoutePrices = useCallback(() => {
-    setWatchedRoutes(prevRoutes => {
-      const updatedRoutes = prevRoutes.map(route => {
-        // Simulate price fluctuation (±20%)
-        const priceChange = (Math.random() - 0.5) * 0.4;
-        const newPrice = route.currentPrice * (1 + priceChange);
-        const percentChange = ((newPrice - route.originalPrice) / route.originalPrice) * 100;
-        
-        // Check if price dropped more than 15%
+  // Lowest estimated fare (midpoint of the cheaper range) from a compare response
+  const cheapestMidpoint = (data) => {
+    const mids = (data?.estimates || [])
+      .filter(e => e.estimated_price_min != null && e.estimated_price_max != null)
+      .map(e => ({ provider: e.provider, mid: (e.estimated_price_min + e.estimated_price_max) / 2 }));
+    if (mids.length === 0) return null;
+    return mids.sort((x, y) => x.mid - y.mid)[0];
+  };
+
+  // Re-check watched routes against the server's current estimates
+  const checkWatchedRoutePrices = useCallback(async () => {
+    const routes = JSON.parse(localStorage.getItem('watchedRoutes') || '[]');
+    if (routes.length === 0) return;
+    const updatedRoutes = await Promise.all(routes.map(async (route) => {
+      try {
+        const res = await axios.post(`${API}/compare-rides`, {
+          pickup: { address: route.pickup, lat: route.pickupCoords.lat, lng: route.pickupCoords.lng },
+          destination: { address: route.destination, lat: route.destCoords.lat, lng: route.destCoords.lng },
+          timezone: getDeviceTimezone(),
+        }, { timeout: 15000 });
+        const best = cheapestMidpoint(res.data);
+        if (!best) return route;
+        const percentChange = ((best.mid - route.originalPrice) / route.originalPrice) * 100;
         if (percentChange < -15 && notificationsEnabled) {
-          sendPriceDropNotification(route, newPrice, percentChange);
+          sendPriceDropNotification(route, best.mid, percentChange);
         }
-        
         return {
           ...route,
-          currentPrice: Math.round(newPrice * 100) / 100,
+          currentPrice: Math.round(best.mid * 100) / 100,
+          bestProvider: best.provider,
           lastChecked: new Date().toISOString(),
           percentChange: Math.round(percentChange)
         };
-      });
-      
-      localStorage.setItem('watchedRoutes', JSON.stringify(updatedRoutes));
-      return updatedRoutes;
-    });
+      } catch (e) {
+        console.warn('[FairFare] Watched route check failed:', e.message);
+        return route;
+      }
+    }));
+    localStorage.setItem('watchedRoutes', JSON.stringify(updatedRoutes));
+    setWatchedRoutes(updatedRoutes);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [notificationsEnabled]);
 
   // Send push notification for price drop
   const sendPriceDropNotification = (route, newPrice, percentChange) => {
     if ('Notification' in window && Notification.permission === 'granted') {
-      const notification = new Notification('🎉 Ride price dropped!', {
-        body: `${route.pickup.substring(0, 20)}... to ${route.destination.substring(0, 20)}...\nNow $${newPrice.toFixed(2)} (${Math.abs(Math.round(percentChange))}% off)!\nCheck FairFare before it goes back up.`,
+      const notification = new Notification('Estimated fare dropped', {
+        body: `${route.pickup.substring(0, 20)}... to ${route.destination.substring(0, 20)}...\nNow about $${Math.round(newPrice)}, down ${Math.abs(Math.round(percentChange))}% from when you started watching.\nOpen FairFare to compare.`,
         icon: '/icon-192.png',
         badge: '/icon-192.png',
         tag: `price-drop-${route.id}`,
@@ -362,8 +387,13 @@ function App() {
       return;
     }
     
-    // Simulated current price
-    const basePrice = 15 + Math.random() * 15;
+    // Starting price = the cheaper estimate from the comparison on screen
+    const best = cheapestMidpoint(results);
+    if (!best) {
+      toast.error('Compare this route first so we have a starting price.');
+      return;
+    }
+    const basePrice = best.mid;
     
     const newRoute = {
       id: Date.now(),
@@ -373,7 +403,7 @@ function App() {
       destCoords,
       originalPrice: Math.round(basePrice * 100) / 100,
       currentPrice: Math.round(basePrice * 100) / 100,
-      bestProvider: 'Lyft',
+      bestProvider: best.provider,
       createdAt: new Date().toISOString(),
       lastChecked: new Date().toISOString(),
       percentChange: 0
@@ -1833,7 +1863,7 @@ function App() {
           {
             provider: 'Uber',
             ride_type: 'UberX',
-            eta_minutes: Math.floor(Math.random() * 5) + 2,
+            eta_minutes: 5,
             price_level: 'Normal demand',
             surge_likelihood: 'Low',
             availability: 'Good',
@@ -1843,7 +1873,7 @@ function App() {
           {
             provider: 'Lyft',
             ride_type: 'Standard',
-            eta_minutes: Math.floor(Math.random() * 5) + 3,
+            eta_minutes: 5,
             price_level: 'Normal demand',
             surge_likelihood: 'Low',
             availability: 'Good',
@@ -1875,6 +1905,7 @@ function App() {
           lat: finalDest.lat,
           lng: finalDest.lng,
         },
+        timezone: getDeviceTimezone(),
       };
       
       console.log('[FairFare:Location] Sending compare request with validated data:', JSON.stringify(requestPayload));
@@ -2049,6 +2080,7 @@ function App() {
           lat: destCoords.lat,
           lng: destCoords.lng,
         },
+        timezone: getDeviceTimezone(),
       }, {
         timeout: 15000
       });
@@ -2120,6 +2152,28 @@ function App() {
     
     if (!uber || !lyft) return null;
     
+    // Fare engine v2: the server sends estimated price ranges. Use them when present.
+    if (uber.estimated_price_min != null && lyft.estimated_price_min != null) {
+      const uberLow = uber.estimated_price_min, uberHigh = uber.estimated_price_max;
+      const lyftLow = lyft.estimated_price_min, lyftHigh = lyft.estimated_price_max;
+      const uberMid = (uberLow + uberHigh) / 2;
+      const lyftMid = (lyftLow + lyftHigh) / 2;
+      const diff = Math.round(Math.abs(uberMid - lyftMid));
+      const cheaperProvider = uberMid <= lyftMid ? 'Uber' : 'Lyft';
+      return {
+        savings: diff,
+        cheaperProvider,
+        uberLow, uberHigh, lyftLow, lyftHigh,
+        cheaperPrice: cheaperProvider === 'Uber' ? uberLow : lyftLow,
+        expensivePrice: cheaperProvider === 'Uber' ? lyftLow : uberLow,
+        cheaperPriceRange: cheaperProvider === 'Uber' ? `${uberLow}–${uberHigh}` : `${lyftLow}–${lyftHigh}`,
+        expensivePriceRange: cheaperProvider === 'Uber' ? `${lyftLow}–${lyftHigh}` : `${uberLow}–${uberHigh}`,
+        cheaperEstimate: cheaperProvider === 'Uber' ? uber : lyft,
+        hasSavings: diff >= 1
+      };
+    }
+    
+    // Offline fallback only: older backend or no connection.
     // Calculate price based on distance and time
     const distance = results.distance_miles || 10;
     const duration = results.duration_minutes || 30;
@@ -3550,7 +3604,7 @@ I'll text you when the driver is assigned.`);
                   </div>
                   <div className="detail-item">
                     <Clock size={16} className="clock-icon" />
-                    <span className="wait-time">{estimate.eta_minutes} min away</span>
+                    <span className="wait-time">~{estimate.eta_minutes} min typical wait</span>
                   </div>
                 </div>
 

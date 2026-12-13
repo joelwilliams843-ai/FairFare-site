@@ -10,5 +10,7 @@ services:
         value: 3.11.0
       - key: GOOGLE_PLACES_API_KEY
         sync: false
+      - key: TICKETMASTER_API_KEY
+        sync: false
       - key: CORS_ORIGINS
         value: "*"

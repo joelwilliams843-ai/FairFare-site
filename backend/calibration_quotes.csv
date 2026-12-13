@@ -1,0 +1,3 @@
+date,time,metro,service,pickup,destination,miles,minutes,quoted_price,notes
+# Example row below. Replace with real quotes; lines starting with # are ignored.
+#2026-12-15,13:10,atlanta,UberX,ATL Airport,Ponce City Market,12.4,19,31.85,no surge shown

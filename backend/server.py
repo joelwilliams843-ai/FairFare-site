@@ -11,8 +11,18 @@ from typing import List, Optional
 import uuid
 from datetime import datetime, timezone
 import math
-import random
+import time
 import httpx
+from dataclasses import asdict
+from zoneinfo import ZoneInfo
+
+from fare_engine import (
+    approximate_us_timezone,
+    estimate_trip,
+    fallback_road_estimate,
+    load_rate_cards,
+)
+from events import event_impact, parse_ticketmaster, ticketmaster_params
 
 
 ROOT_DIR = Path(__file__).parent
@@ -94,18 +104,28 @@ class Location(BaseModel):
 class CompareRequest(BaseModel):
     pickup: Location
     destination: Location
+    timezone: Optional[str] = None  # IANA name from the rider's phone, e.g. "America/New_York"
 
 class RideEstimate(BaseModel):
     provider: str
     ride_type: str
-    eta_minutes: int  # Pickup time estimate
-    price_level: str  # "Cheap", "Moderate", "Busy"
+    eta_minutes: int  # Typical pickup wait for current demand (not live)
+    price_level: str  # Demand label shown in the app
     surge_likelihood: str  # "Low", "Moderate", "High"
     availability: str  # "Good", "Limited", "Busy"
     deep_link: str
     web_link: str
+    estimated_price_min: Optional[int] = None  # USD, estimate
+    estimated_price_max: Optional[int] = None  # USD, estimate
+    surge_reason: Optional[str] = None
 
 class CompareResponse(BaseModel):
+    local_time: Optional[str] = None
+    timezone: Optional[str] = None
+    demand_level: Optional[int] = None
+    events: List[dict] = []
+    distance_source: Optional[str] = None  # "road" or "approximate"
+    pricing_note: str = "Estimates, not quotes. The final price is set in the Uber or Lyft app."
     estimates: List[RideEstimate]
     distance_miles: float
     duration_minutes: int
@@ -144,106 +164,8 @@ def calculate_distance(lat1: float, lng1: float, lat2: float, lng2: float) -> fl
     return distance
 
 
-def estimate_duration(distance_miles: float) -> int:
-    """Estimate trip duration in minutes based on distance"""
-    # Assume average speed of 25 mph in city, 45 mph for longer trips
-    if distance_miles < 10:
-        avg_speed = 25  # City driving
-    elif distance_miles < 50:
-        avg_speed = 35  # Mix of city and highway
-    else:
-        avg_speed = 45  # Mostly highway
-    
-    duration_hours = distance_miles / avg_speed
-    duration_minutes = int(duration_hours * 60)
-    
-    return max(duration_minutes, 5)  # Minimum 5 minutes
-
-
-def get_time_context():
-    """Get current time context for decision making"""
-    now = datetime.now(timezone.utc)
-    hour = now.hour
-    weekday = now.weekday()  # 0=Monday, 6=Sunday
-    
-    is_weekend = weekday >= 5
-    is_rush_hour = (7 <= hour <= 9) or (17 <= hour <= 19)
-    is_late_night = hour >= 22 or hour <= 5
-    is_midday = 10 <= hour <= 16
-    
-    return {
-        "is_weekend": is_weekend,
-        "is_rush_hour": is_rush_hour,
-        "is_late_night": is_late_night,
-        "is_midday": is_midday,
-        "hour": hour,
-        "weekday": weekday
-    }
-
-
-def generate_decision_estimates(distance_miles: float, pickup: Location, destination: Location) -> tuple[List[RideEstimate], str, str]:
-    """Generate decision-based ride estimates - Mobility Decision Assistant"""
-    
-    time_ctx = get_time_context()
-    
-    # Traveler-friendly demand levels
-    # Good time to ride | Normal demand | Busy — expect delays | High demand — consider waiting
-    if time_ctx["is_rush_hour"]:
-        uber_price_level = "High demand — consider waiting"
-        lyft_price_level = "High demand — consider waiting"
-        uber_surge = "High"
-        lyft_surge = "High"
-        uber_availability = "Limited"
-        lyft_availability = "Limited"
-        decision_hint = "Rush hour traffic ahead. Rides may take longer to arrive."
-        recommendation = "Tip: Waiting 20–30 minutes may reduce wait times and surge likelihood."
-    elif time_ctx["is_late_night"]:
-        uber_price_level = "Normal demand"
-        lyft_price_level = "Normal demand"
-        uber_surge = "Moderate"
-        lyft_surge = "Low"
-        uber_availability = "Limited"
-        lyft_availability = "Limited"
-        decision_hint = "Late night — fewer drivers available."
-        recommendation = "Recommended: Book now. Driver availability decreases after midnight."
-    elif time_ctx["is_weekend"] and not time_ctx["is_midday"]:
-        uber_price_level = "Busy — expect delays"
-        lyft_price_level = "Normal demand"
-        uber_surge = "Moderate"
-        lyft_surge = "Moderate"
-        uber_availability = "Good"
-        lyft_availability = "Good"
-        decision_hint = "Weekend evening — moderate activity."
-        recommendation = "Recommended: Book within 5 minutes for fastest pickup."
-    else:
-        uber_price_level = "Good time to ride"
-        lyft_price_level = "Good time to ride"
-        uber_surge = "Low"
-        lyft_surge = "Low"
-        uber_availability = "Good"
-        lyft_availability = "Good"
-        decision_hint = "Low traffic period — drivers readily available."
-        recommendation = "Recommended: Book now for standard rates and quick pickup."
-    
-    # Adjust for longer distances
-    if distance_miles > 20:
-        decision_hint += " Longer trip — consider comfort options."
-    
-    # Wait times based on availability
-    if uber_availability == "Good":
-        uber_wait = random.randint(2, 6)
-    elif uber_availability == "Limited":
-        uber_wait = random.randint(6, 12)
-    else:
-        uber_wait = random.randint(10, 18)
-    
-    if lyft_availability == "Good":
-        lyft_wait = random.randint(2, 6)
-    elif lyft_availability == "Limited":
-        lyft_wait = random.randint(6, 12)
-    else:
-        lyft_wait = random.randint(10, 18)
-    
+def build_deep_links(pickup: Location, destination: Location) -> dict:
+    """Deep links that open Uber or Lyft with the trip filled in."""
     # Create deep links with coordinates AND address labels
     pickup_lat = pickup.lat or 0
     pickup_lng = pickup.lng or 0
@@ -281,30 +203,127 @@ def generate_decision_estimates(distance_miles: float, pickup: Location, destina
     lyft_deeplink = f"lyft://ridetype?id=lyft&pickup[latitude]={pickup_lat}&pickup[longitude]={pickup_lng}&pickup[address]={pickup_label}&destination[latitude]={dest_lat}&destination[longitude]={dest_lng}&destination[address]={dest_label}"
     lyft_web = f"https://ride.lyft.com/?pickup[latitude]={pickup_lat}&pickup[longitude]={pickup_lng}&pickup[address]={pickup_label}&destination[latitude]={dest_lat}&destination[longitude]={dest_lng}&destination[address]={dest_label}"
     
-    estimates = [
-        RideEstimate(
-            provider="Uber",
-            ride_type="UberX",
-            eta_minutes=uber_wait,
-            price_level=uber_price_level,
-            surge_likelihood=uber_surge,
-            availability=uber_availability,
-            deep_link=uber_deeplink,
-            web_link=uber_web
-        ),
-        RideEstimate(
-            provider="Lyft",
-            ride_type="Standard",
-            eta_minutes=lyft_wait,
-            price_level=lyft_price_level,
-            surge_likelihood=lyft_surge,
-            availability=lyft_availability,
-            deep_link=lyft_deeplink,
-            web_link=lyft_web
-        )
-    ]
-    
-    return estimates, decision_hint, recommendation
+    return {
+        "Uber": (uber_deeplink, uber_web),
+        "Lyft": (lyft_deeplink, lyft_web),
+    }
+
+
+# ============== Fare engine v2 helpers ==============
+
+RATE_CARDS = load_rate_cards()
+TICKETMASTER_API_KEY = os.environ.get('TICKETMASTER_API_KEY', '')
+
+# Small in-memory caches. They reset when the server restarts, which is fine.
+_route_cache: dict = {}
+_tz_cache: dict = {}
+_event_cache: dict = {}
+ROUTE_TTL = 15 * 60
+TZ_TTL = 7 * 24 * 3600
+EVENT_TTL = 3 * 3600
+
+
+def _cache_get(cache: dict, key, ttl: int):
+    hit = cache.get(key)
+    if hit and time.time() - hit[0] < ttl:
+        return hit[1]
+    return None
+
+
+def _cache_put(cache: dict, key, value, max_items: int = 5000):
+    if len(cache) >= max_items:
+        cache.clear()
+    cache[key] = (time.time(), value)
+
+
+async def get_road_route(plat, plng, dlat, dlng, straight_miles):
+    """Road miles and drive minutes from Google Routes API (traffic-aware).
+    Falls back to an approximation if the API is off or fails."""
+    key = (round(plat, 3), round(plng, 3), round(dlat, 3), round(dlng, 3))
+    cached = _cache_get(_route_cache, key, ROUTE_TTL)
+    if cached:
+        return cached
+    if GOOGLE_PLACES_API_KEY and http_client is not None:
+        try:
+            r = await http_client.post(
+                "https://routes.googleapis.com/directions/v2:computeRoutes",
+                headers={
+                    "X-Goog-Api-Key": GOOGLE_PLACES_API_KEY,
+                    "X-Goog-FieldMask": "routes.distanceMeters,routes.duration",
+                },
+                json={
+                    "origin": {"location": {"latLng": {"latitude": plat, "longitude": plng}}},
+                    "destination": {"location": {"latLng": {"latitude": dlat, "longitude": dlng}}},
+                    "travelMode": "DRIVE",
+                    "routingPreference": "TRAFFIC_AWARE",
+                },
+            )
+            if r.status_code == 200 and r.json().get("routes"):
+                route = r.json()["routes"][0]
+                miles = route["distanceMeters"] / 1609.344
+                minutes = max(1, round(int(route["duration"].rstrip("s")) / 60))
+                result = (miles, minutes, "road")
+                _cache_put(_route_cache, key, result)
+                return result
+            logging.warning(f"Routes API returned {r.status_code}: {r.text[:200]}")
+        except Exception as e:
+            logging.warning(f"Routes API failed: {e}")
+    miles, minutes = fallback_road_estimate(straight_miles)
+    return miles, minutes, "approximate"
+
+
+def _valid_tz(name: Optional[str]) -> bool:
+    if not name:
+        return False
+    try:
+        ZoneInfo(name)
+        return True
+    except Exception:
+        return False
+
+
+async def resolve_timezone(client_tz, lat, lng, now_utc) -> str:
+    """The rider's phone time zone, else Google Time Zone API, else a guess."""
+    if _valid_tz(client_tz):
+        return client_tz
+    key = (round(lat, 1), round(lng, 1))
+    cached = _cache_get(_tz_cache, key, TZ_TTL)
+    if cached:
+        return cached
+    if GOOGLE_PLACES_API_KEY and http_client is not None:
+        try:
+            r = await http_client.get(
+                "https://maps.googleapis.com/maps/api/timezone/json",
+                params={"location": f"{lat},{lng}", "timestamp": int(now_utc.timestamp()),
+                        "key": GOOGLE_PLACES_API_KEY},
+            )
+            tz = r.json().get("timeZoneId") if r.status_code == 200 else None
+            if _valid_tz(tz):
+                _cache_put(_tz_cache, key, tz)
+                return tz
+        except Exception as e:
+            logging.warning(f"Time Zone API failed: {e}")
+    return approximate_us_timezone(lat, lng)
+
+
+async def get_area_events(lat, lng, now_utc):
+    """Events within 25 miles, cached per ~15-mile grid cell for 3 hours."""
+    if not TICKETMASTER_API_KEY or http_client is None:
+        return []
+    key = (round(lat * 4) / 4, round(lng * 4) / 4)
+    cached = _cache_get(_event_cache, key, EVENT_TTL)
+    if cached is not None:
+        return cached
+    r = await http_client.get(
+        "https://app.ticketmaster.com/discovery/v2/events.json",
+        params=ticketmaster_params(key[0], key[1], now_utc, TICKETMASTER_API_KEY),
+    )
+    if r.status_code != 200:
+        logging.warning(f"Ticketmaster returned {r.status_code}")
+        return []
+    events = parse_ticketmaster(r.json())
+    _cache_put(_event_cache, key, events, max_items=500)
+    return events
 
 
 # Add your routes to the router instead of directly to app
@@ -368,23 +387,56 @@ async def compare_rides(request: CompareRequest):
         logging.warning(f"Very short distance: {distance:.2f} miles.")
         route_status = "too_short"
     
-    # Calculate estimated duration
-    duration = estimate_duration(distance)
-    
-    # Generate decision-based estimates (no fake prices)
-    estimates, decision_hint, recommendation = generate_decision_estimates(distance, request.pickup, request.destination)
-    
-    # Adjust decision hint for edge cases
+    # Road distance and drive time (Google Routes API, with a fallback)
+    road_miles, duration, distance_source = await get_road_route(
+        pickup_lat, pickup_lng, dest_lat, dest_lng, distance
+    )
+
+    # Rider's local time zone: phone first, then Google, then a rough guess
+    now_utc = datetime.now(timezone.utc)
+    tz_name = await resolve_timezone(request.timezone, pickup_lat, pickup_lng, now_utc)
+
+    # Events near the trip (Ticketmaster), if a key is configured
+    ev_level, ev_reasons, ev_advice, ev_used = 0, [], None, []
+    try:
+        area_events = await get_area_events(pickup_lat, pickup_lng, now_utc)
+        ev_level, ev_reasons, ev_advice, ev_used = event_impact(
+            area_events, (pickup_lat, pickup_lng), (dest_lat, dest_lng), now_utc, ZoneInfo(tz_name)
+        )
+    except Exception as e:
+        logging.warning(f"Event check skipped: {e}")
+
+    trip = estimate_trip(
+        pickup=(pickup_lat, pickup_lng),
+        destination=(dest_lat, dest_lng),
+        road_miles=road_miles,
+        drive_minutes=duration,
+        tz_name=tz_name,
+        now_utc=now_utc,
+        event_level=ev_level,
+        event_reasons=ev_reasons,
+        event_advice=ev_advice,
+        events=ev_used,
+        cards=RATE_CARDS,
+    )
+
+    links = build_deep_links(request.pickup, request.destination)
+    estimates = []
+    for est in trip.estimates:
+        deep, web = links.get(est.provider, ("", ""))
+        estimates.append(RideEstimate(**asdict(est), deep_link=deep, web_link=web))
+
+    decision_hint, recommendation = trip.decision_hint, trip.recommendation
     if route_status == "too_short":
         decision_hint = "Very short trip — consider walking or biking."
         recommendation = "Tip: Save money and time by walking this short distance."
     elif route_status == "long_trip":
-        decision_hint = f"Long trip ({distance:.0f} miles) — plan for extended travel time."
+        decision_hint = f"Long trip ({road_miles:.0f} miles) — plan for extended travel time."
         recommendation = "Recommended: Book now and confirm driver before starting."
-    
+
     return CompareResponse(
         estimates=estimates,
-        distance_miles=round(distance, 2),
+        distance_miles=round(road_miles, 2),
         duration_minutes=duration,
         pickup_coords={
             "lat": pickup_lat,
@@ -399,7 +451,12 @@ async def compare_rides(request: CompareRequest):
         route_status=route_status,
         decision_hint=decision_hint,
         recommendation=recommendation,
-        requires_confirmation=requires_confirmation
+        requires_confirmation=requires_confirmation,
+        local_time=trip.local_time,
+        timezone=tz_name,
+        demand_level=trip.demand_level,
+        events=trip.events,
+        distance_source=distance_source,
     )
 
 @api_router.post("/status", response_model=StatusCheck)
