@@ -232,8 +232,13 @@ jobs:
         # Create private_keys directory for altool
         mkdir -p ~/.private_keys
         
-        # Decode API key from base64 and save as .p8 file
-        echo "$APP_STORE_CONNECT_API_KEY" | base64 --decode > ~/.private_keys/AuthKey_${APP_STORE_CONNECT_KEY_ID}.p8
+        # Save the API key as a .p8 file. Accepts either the raw .p8 text
+        # (starts with -----BEGIN PRIVATE KEY-----) or a base64-encoded copy.
+        if printf '%s' "$APP_STORE_CONNECT_API_KEY" | grep -q "BEGIN PRIVATE KEY"; then
+          printf '%s\n' "$APP_STORE_CONNECT_API_KEY" > ~/.private_keys/AuthKey_${APP_STORE_CONNECT_KEY_ID}.p8
+        else
+          echo "$APP_STORE_CONNECT_API_KEY" | base64 --decode > ~/.private_keys/AuthKey_${APP_STORE_CONNECT_KEY_ID}.p8
+        fi
         
         echo "API Key file created at: ~/.private_keys/AuthKey_${APP_STORE_CONNECT_KEY_ID}.p8"
         
