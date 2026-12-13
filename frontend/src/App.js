@@ -2141,7 +2141,25 @@ function App() {
   };
 
   // Calculate savings between options
+  // Adds per-provider ranges and decides whether the price gap is big enough
+  // to call one option "cheapest" (at least $3 and 8% of the typical fare).
   const getSavingsInfo = () => {
+    const info = computeSavingsInfo();
+    if (!info) return null;
+    const uberMid = Math.round((info.uberLow + info.uberHigh) / 2);
+    const lyftMid = Math.round((info.lyftLow + info.lyftHigh) / 2);
+    const gap = Math.abs(uberMid - lyftMid);
+    const meaningful = gap >= Math.max(3, 0.08 * Math.min(uberMid, lyftMid));
+    return {
+      ...info,
+      savings: gap,
+      hasSavings: meaningful,
+      rangeFor: { Uber: `${info.uberLow}–${info.uberHigh}`, Lyft: `${info.lyftLow}–${info.lyftHigh}` },
+      typicalFor: { Uber: uberMid, Lyft: lyftMid },
+    };
+  };
+
+  const computeSavingsInfo = () => {
     if (!results || !results.estimates || results.estimates.length < 2) {
       return null;
     }
@@ -2438,10 +2456,10 @@ function App() {
     setLastBookedRide({
       provider: estimate.provider,
       destination: destination,
-      estimatedSavings: savingsInfo?.savings || 0,
-      priceRange: estimate.provider === savingsInfo?.cheaperProvider 
-        ? savingsInfo?.cheaperPriceRange 
-        : savingsInfo?.expensivePriceRange,
+      // Only count savings when the rider picked the meaningfully cheaper option
+      estimatedSavings: (savingsInfo?.hasSavings && estimate.provider === savingsInfo.cheaperProvider)
+        ? savingsInfo.savings : 0,
+      priceRange: savingsInfo?.rangeFor?.[estimate.provider] || '',
       timestamp: Date.now()
     });
   };
@@ -3560,8 +3578,8 @@ I'll text you when the driver is assigned.`);
           <div className="estimates-list">
             {results.estimates.map((estimate, idx) => {
               // Determine if this is the fastest option (lowest ETA)
-              const isFastest = results.estimates.every(e => estimate.eta_minutes <= e.eta_minutes);
-              const isCheapest = getSavingsInfo()?.cheaperProvider === estimate.provider;
+              const isFastest = results.estimates.every(e => e === estimate || estimate.eta_minutes < e.eta_minutes);
+              const isCheapest = !!getSavingsInfo()?.hasSavings && getSavingsInfo().cheaperProvider === estimate.provider;
               
               return (
               <div
@@ -3590,9 +3608,9 @@ I'll text you when the driver is assigned.`);
                 {getSavingsInfo() && (
                   <div className="estimated-price-container">
                     <div className="estimated-price">
-                      Estimated ${isCheapest 
+                      Estimated ${getSavingsInfo().rangeFor[estimate.provider] || (isCheapest
                         ? getSavingsInfo().cheaperPriceRange
-                        : getSavingsInfo().expensivePriceRange}
+                        : getSavingsInfo().expensivePriceRange)}
                     </div>
                     <div className="price-disclaimer">Final price shown in Uber/Lyft app</div>
                   </div>
@@ -3637,13 +3655,13 @@ I'll text you when the driver is assigned.`);
             <h3 className="share-card-title">Your Comparison</h3>
             <div className="price-comparison-list">
               {results.estimates.map((estimate, idx) => {
-                const isCheapest = getSavingsInfo()?.cheaperProvider === estimate.provider;
+                const isCheapest = !!getSavingsInfo()?.hasSavings && getSavingsInfo().cheaperProvider === estimate.provider;
                 return (
                 <div key={idx} className={`price-row ${isCheapest ? 'best' : ''}`}>
                   <span className="price-provider">{estimate.provider}</span>
                   <span className="price-value">
                     {isCheapest && <span className="best-tag">CHEAPEST</span>}
-                    ~${isCheapest ? getSavingsInfo().cheaperPrice : getSavingsInfo()?.expensivePrice}.00
+                    ~${getSavingsInfo()?.typicalFor?.[estimate.provider] ?? '--'}
                   </span>
                 </div>
               );
@@ -3651,7 +3669,11 @@ I'll text you when the driver is assigned.`);
             </div>
             <div className="savings-highlight">
               <DollarSign size={20} />
-              <span>You could save <strong>$5.75</strong> with FairFare!</span>
+              {getSavingsInfo()?.hasSavings ? (
+                <span>Picking {getSavingsInfo().cheaperProvider} could save about <strong>${getSavingsInfo().savings}</strong></span>
+              ) : (
+                <span>Prices are close. Pick whichever arrives first.</span>
+              )}
             </div>
             <button
               data-testid="share-savings-btn"
