@@ -26,18 +26,18 @@ from zoneinfo import ZoneInfo
 RATE_CARD_PATH = Path(__file__).parent / "rate_cards.json"
 
 # How far off an uncalibrated rate card can be. Narrows after calibration.
-MODEL_UNCERTAINTY = 0.08
+MODEL_UNCERTAINTY = 0.06
 
 # Demand levels. Labels match what the app already displays.
 DEMAND_LEVELS = {
     0: {"label": "Good time to ride", "surge": "Low", "availability": "Good",
-        "multiplier": (1.00, 1.10), "typical_wait": 4},
+        "multiplier": (1.00, 1.08), "typical_wait": 4},
     1: {"label": "Normal demand", "surge": "Low", "availability": "Good",
-        "multiplier": (1.00, 1.20), "typical_wait": 5},
+        "multiplier": (1.00, 1.15), "typical_wait": 5},
     2: {"label": "Busy — expect delays", "surge": "Moderate", "availability": "Limited",
-        "multiplier": (1.10, 1.50), "typical_wait": 8},
+        "multiplier": (1.05, 1.30), "typical_wait": 8},
     3: {"label": "High demand — consider waiting", "surge": "High", "availability": "Busy",
-        "multiplier": (1.30, 2.20), "typical_wait": 11},
+        "multiplier": (1.25, 1.80), "typical_wait": 11},
 }
 
 PROVIDER_FOR_SERVICE = {"UberX": "Uber", "Lyft Standard": "Lyft"}
